@@ -404,18 +404,16 @@ impl Sn76489 {
     /// noise_attenuation (1) + noise_white (1) + latched_register (1) +
     /// stereo_panning (1) = 30 bytes.
     pub fn save_state(&self, out: &mut Vec<u8>) {
-        for i in 0..3 {
-            out.extend_from_slice(&self.tone_period[i].to_le_bytes());
+        for period in self.tone_period {
+            out.extend_from_slice(&period.to_le_bytes());
         }
-        for i in 0..3 {
-            out.extend_from_slice(&self.tone_counter[i].to_le_bytes());
+        for counter in self.tone_counter {
+            out.extend_from_slice(&counter.to_le_bytes());
         }
-        for i in 0..3 {
-            out.push(u8::from(self.tone_output[i]));
+        for output in self.tone_output {
+            out.push(u8::from(output));
         }
-        for i in 0..3 {
-            out.push(self.tone_attenuation[i]);
-        }
+        out.extend_from_slice(&self.tone_attenuation);
         out.push(self.noise_mode);
         out.extend_from_slice(&self.noise_period.to_le_bytes());
         out.extend_from_slice(&self.noise_counter.to_le_bytes());
@@ -434,20 +432,20 @@ impl Sn76489 {
             return Err("SN76489 state truncated".into());
         }
         let mut p = 0;
-        for i in 0..3 {
-            self.tone_period[i] = u16::from_le_bytes([data[p], data[p + 1]]);
+        for period in &mut self.tone_period {
+            *period = u16::from_le_bytes([data[p], data[p + 1]]);
             p += 2;
         }
-        for i in 0..3 {
-            self.tone_counter[i] = u16::from_le_bytes([data[p], data[p + 1]]);
+        for counter in &mut self.tone_counter {
+            *counter = u16::from_le_bytes([data[p], data[p + 1]]);
             p += 2;
         }
-        for i in 0..3 {
-            self.tone_output[i] = data[p] != 0;
+        for output in &mut self.tone_output {
+            *output = data[p] != 0;
             p += 1;
         }
-        for i in 0..3 {
-            self.tone_attenuation[i] = data[p];
+        for attenuation in &mut self.tone_attenuation {
+            *attenuation = data[p];
             p += 1;
         }
         self.noise_mode = data[p];
@@ -725,8 +723,8 @@ mod tests {
     fn new_psg_is_silent() {
         let psg = Sn76489::new(3_579_545, NoiseLfsr::Sega16);
         // All attenuations default to $0F (silent)
-        for ch in 0..3 {
-            assert_eq!(psg.tone_attenuation[ch], 0x0F);
+        for attenuation in psg.tone_attenuation {
+            assert_eq!(attenuation, 0x0F);
         }
         assert_eq!(psg.noise_attenuation, 0x0F);
     }
