@@ -1,11 +1,8 @@
 //! Texas Instruments SN76489 Programmable Sound Generator.
 //!
-//! Adapted from `Emu198x-Oldest/crates/ti-sn76489` (port 2026-06-01) as
-//! the second of four commits unlocking ColecoVision. Self-contained
-//! port with no external chip dependencies; pair-mate to
+//! Self-contained, with no external chip dependencies; pair-mate to
 //! [`emu198x-ti-tms9918`](https://docs.rs/emu198x-ti-tms9918) for the TMS9918-family
-//! machine stack. Per-machine accuracy backlogs are tracked in GitHub
-//! Issues by `system:` label (see `docs/status/outstanding-work.md`).
+//! machine stack.
 //!
 //! The SN76489 (and pin-compatible variants SN76489A, SN76494, NCR8496,
 //! Sega PSG 315-5124) provides three square-wave tone channels and one
@@ -20,8 +17,9 @@
 //! register; the noise channel has a 3-bit mode register selecting
 //! period and feedback type.
 //!
-//! Output is downsampled to 48 kHz stereo (identical L/R by default;
-//! the Game Gear variant adds per-channel stereo panning).
+//! Output is downsampled to 48 kHz stereo, with identical left and right
+//! channels. The Game Gear stereo panning register is stored but not applied
+//! to the output; see <https://github.com/emu198x/emu198x/issues/149>.
 
 #![allow(clippy::cast_possible_truncation)]
 #![allow(clippy::cast_precision_loss)]
@@ -345,8 +343,9 @@ impl Sn76489 {
 
     /// Take stereo audio output (interleaved L, R pairs at 48 kHz).
     ///
-    /// Applies Game Gear stereo panning. For non-GG systems where
-    /// `stereo_panning` is $FF, left and right are identical.
+    /// Left and right are identical: the mono mix is duplicated. The stored
+    /// `stereo_panning` is not applied; see
+    /// <https://github.com/emu198x/emu198x/issues/149>.
     pub fn take_buffer_stereo(&mut self) -> Vec<f32> {
         let mono = std::mem::take(&mut self.buffer);
         // For true stereo we'd need to mix per-channel, but the mono
