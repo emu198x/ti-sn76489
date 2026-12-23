@@ -17,9 +17,9 @@
 //! register; the noise channel has a 3-bit mode register selecting
 //! period and feedback type.
 //!
-//! Output is downsampled to 48 kHz stereo, with identical left and right
-//! channels. The Game Gear stereo panning register is stored but not applied
-//! to the output; see <https://github.com/emu198x/emu198x/issues/149>.
+//! Output is downsampled to 48 kHz mono. A Game Gear calls
+//! [`Sn76489::enable_stereo`] to have its panning register applied and take
+//! left and right separately.
 
 #![allow(clippy::cast_possible_truncation)]
 #![allow(clippy::cast_precision_loss)]
@@ -65,9 +65,28 @@ pub struct Sn76489 {
     buffer: Vec<f32>,
     channel_buffers: [Vec<f32>; 4],
 
-    // Stereo panning (Game Gear extension). Bits 7-0: R3 L3 R2 L2 R1 L1 R0 L0.
-    // Default $FF = all channels to both speakers.
+    // Stereo panning (Game Gear extension). Bits 7-4 send channels 3-0 to the
+    // left, bits 3-0 send them to the right. Default $FF = all to both.
     stereo_panning: u8,
+
+    /// The stereo mix, when a machine has asked for one. It is left out of the
+    /// chip's saved form, which mono machines share: see [`StereoMix`].
+    #[serde(skip)]
+    stereo: Option<StereoMix>,
+}
+
+/// The left and right mixes in progress, with their filter history.
+///
+/// A machine that uses stereo saves this beside the chip, from
+/// [`Sn76489::stereo_mix`], and puts it back with
+/// [`Sn76489::restore_stereo_mix`].
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct StereoMix {
+    accumulator: [f32; 2],
+    hp_prev_in: [f32; 2],
+    hp_prev_out: [f32; 2],
+    /// Interleaved, left first.
+    buffer: Vec<f32>,
 }
 
 /// Which noise LFSR the SN76489 uses — it differs by host machine, not chip label.
@@ -159,7 +178,36 @@ impl Sn76489 {
             }),
 
             stereo_panning: 0xFF,
+            stereo: None,
         }
+    }
+
+    /// Apply the panning register from now on, for [`take_buffer_stereo`].
+    ///
+    /// Both sides continue from the mono mix, so a chip restored from a state
+    /// that has no [`StereoMix`] carries on without a click.
+    ///
+    /// [`take_buffer_stereo`]: Self::take_buffer_stereo
+    pub fn enable_stereo(&mut self) {
+        if self.stereo.is_none() {
+            self.stereo = Some(StereoMix {
+                accumulator: [self.accumulator; 2],
+                hp_prev_in: [self.hp_prev_in; 2],
+                hp_prev_out: [self.hp_prev_out; 2],
+                buffer: self.buffer.iter().flat_map(|&s| [s, s]).collect(),
+            });
+        }
+    }
+
+    /// The stereo mix in progress, or `None` when stereo is off.
+    #[must_use]
+    pub const fn stereo_mix(&self) -> Option<&StereoMix> {
+        self.stereo.as_ref()
+    }
+
+    /// Turn stereo on, carrying on from a saved mix.
+    pub fn restore_stereo_mix(&mut self, mix: StereoMix) {
+        self.stereo = Some(mix);
     }
 
     /// Write a byte to the PSG data port.
@@ -241,6 +289,9 @@ impl Sn76489 {
     }
 
     /// Write the Game Gear stereo panning register ($06 on GG).
+    ///
+    /// It has no effect until [`enable_stereo`](Self::enable_stereo). Samples
+    /// already generated keep the panning they were made with.
     pub fn write_stereo(&mut self, value: u8) {
         self.stereo_panning = value;
     }
@@ -298,22 +349,35 @@ impl Sn76489 {
         for (acc, ch) in self.channel_accumulators.iter_mut().zip(per_channel.iter()) {
             *acc += ch;
         }
+        if let Some(stereo) = &mut self.stereo {
+            for (channel, level) in per_channel.iter().enumerate() {
+                for (side, shift) in [4, 0].into_iter().enumerate() {
+                    if self.stereo_panning >> (shift + channel) & 1 != 0 {
+                        stereo.accumulator[side] += level;
+                    }
+                }
+            }
+        }
         self.sample_count += 1;
 
         self.resample_phase = self.resample_phase.saturating_add(SAMPLE_RATE);
         if self.resample_phase >= self.internal_clock_hz {
             let avg = self.accumulator / self.sample_count as f32;
 
-            // The raw chip output is unipolar and normally AC-coupled by the
-            // surrounding hardware, so remove DC before exposing samples.
-            const DC_BLOCK_ALPHA: f32 = 0.9952;
-            let filtered = DC_BLOCK_ALPHA * (self.hp_prev_out + avg - self.hp_prev_in);
-            self.hp_prev_in = avg;
-            self.hp_prev_out = filtered;
-
-            self.buffer.push(filtered);
+            self.buffer
+                .push(block_dc(avg, &mut self.hp_prev_in, &mut self.hp_prev_out));
 
             let count = self.sample_count as f32;
+            if let Some(stereo) = &mut self.stereo {
+                for side in 0..2 {
+                    let avg = std::mem::take(&mut stereo.accumulator[side]) / count;
+                    stereo.buffer.push(block_dc(
+                        avg,
+                        &mut stereo.hp_prev_in[side],
+                        &mut stereo.hp_prev_out[side],
+                    ));
+                }
+            }
             for (i, acc) in self.channel_accumulators.iter_mut().enumerate() {
                 self.channel_buffers[i].push(*acc / count);
                 *acc = 0.0;
@@ -330,6 +394,9 @@ impl Sn76489 {
     /// Returns mono f32 samples at 48 kHz, centered around zero.
     pub fn take_buffer(&mut self) -> Vec<f32> {
         let mono = std::mem::take(&mut self.buffer);
+        if let Some(stereo) = &mut self.stereo {
+            stereo.buffer.clear();
+        }
         self.drop_old_channel_samples(mono.len());
         mono
     }
@@ -356,19 +423,16 @@ impl Sn76489 {
 
     /// Take stereo audio output (interleaved L, R pairs at 48 kHz).
     ///
-    /// Left and right are identical: the mono mix is duplicated. The stored
-    /// `stereo_panning` is not applied; see
-    /// <https://github.com/emu198x/emu198x/issues/149>.
+    /// This and [`take_buffer`](Self::take_buffer) are two views of the same
+    /// interval, so taking either empties both. Without
+    /// [`enable_stereo`](Self::enable_stereo), both sides are the mono mix.
     pub fn take_buffer_stereo(&mut self) -> Vec<f32> {
+        let stereo = self
+            .stereo
+            .as_mut()
+            .map(|mix| std::mem::take(&mut mix.buffer));
         let mono = self.take_buffer();
-        // For true stereo we'd need to mix per-channel, but the mono
-        // buffer is already mixed. Return duplicated L/R for now.
-        let mut stereo = Vec::with_capacity(mono.len() * 2);
-        for s in &mono {
-            stereo.push(*s);
-            stereo.push(*s);
-        }
-        stereo
+        stereo.unwrap_or_else(|| mono.iter().flat_map(|&s| [s, s]).collect())
     }
 
     // -----------------------------------------------------------------------
@@ -480,6 +544,16 @@ impl Sn76489 {
         p += 1;
         Ok(p)
     }
+}
+
+/// The raw chip output is unipolar and normally AC-coupled by the surrounding
+/// hardware, so remove DC before exposing samples.
+fn block_dc(input: f32, prev_in: &mut f32, prev_out: &mut f32) -> f32 {
+    const DC_BLOCK_ALPHA: f32 = 0.9952;
+    let output = DC_BLOCK_ALPHA * (*prev_out + input - *prev_in);
+    *prev_in = input;
+    *prev_out = output;
+    output
 }
 
 // ---------------------------------------------------------------------------
@@ -743,6 +817,114 @@ mod tests {
             assert!(psg.channel_buffers.iter().all(|ch| ch.len() == mono.len()));
         }
         assert!(!psg.take_channel_buffers()[0].is_empty());
+    }
+
+    /// Turns one channel on at full volume.
+    fn sounding(psg: &mut Sn76489, channel: u8) {
+        if channel < 3 {
+            psg.write(0x80 | channel << 5 | 0x0E);
+            psg.write(0x07);
+        } else {
+            psg.write(0xE4);
+        }
+        psg.write(0x90 | channel << 5);
+    }
+
+    fn ticks(psg: &mut Sn76489, count: u32) {
+        for _ in 0..count {
+            psg.tick();
+        }
+    }
+
+    fn sides(stereo: &[f32]) -> [Vec<f32>; 2] {
+        [0, 1].map(|side| stereo.iter().skip(side).step_by(2).copied().collect())
+    }
+
+    #[test]
+    fn every_panning_value_routes_every_channel() {
+        for channel in 0..4 {
+            for panning in 0..=0xFF_u8 {
+                let mut psg = Sn76489::new(3_579_545, NoiseLfsr::Sega16);
+                psg.enable_stereo();
+                sounding(&mut psg, channel);
+                psg.write_stereo(panning);
+                ticks(&mut psg, 20_000);
+                let mut mono = Sn76489::new(3_579_545, NoiseLfsr::Sega16);
+                sounding(&mut mono, channel);
+                ticks(&mut mono, 20_000);
+                let mono = mono.take_buffer();
+                assert!(mono.iter().any(|&sample| sample != 0.0));
+
+                let [left, right] = sides(&psg.take_buffer_stereo());
+                for (side, bit) in [(left, 4 + channel), (right, channel)] {
+                    if panning >> bit & 1 != 0 {
+                        assert_eq!(side, mono, "channel {channel}, ${panning:02X}, bit {bit}");
+                    } else {
+                        assert_eq!(side, vec![0.0; mono.len()]);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_panning_write_leaves_earlier_samples_alone() {
+        let mut psg = Sn76489::new(3_579_545, NoiseLfsr::Sega16);
+        psg.enable_stereo();
+        sounding(&mut psg, 0);
+        psg.write_stereo(0x10);
+        ticks(&mut psg, 20_000);
+        let samples = psg.stereo_mix().expect("stereo").buffer.len() / 2;
+        psg.write_stereo(0x01);
+        ticks(&mut psg, 20_000);
+        let [left, right] = sides(&psg.take_buffer_stereo());
+        assert!(right[..samples].iter().all(|&sample| sample == 0.0));
+        assert!(left[..samples].iter().any(|&sample| sample != 0.0));
+        assert!(right[samples..].iter().any(|&sample| sample != 0.0));
+    }
+
+    #[test]
+    fn taking_either_output_empties_both() {
+        let mut psg = Sn76489::new(3_579_545, NoiseLfsr::Sega16);
+        psg.enable_stereo();
+        ticks(&mut psg, 20_000);
+        assert_eq!(psg.take_buffer_stereo().len() % 2, 0);
+        assert!(psg.take_buffer().is_empty());
+        ticks(&mut psg, 20_000);
+        assert!(!psg.take_buffer().is_empty());
+        assert!(psg.take_buffer_stereo().is_empty());
+    }
+
+    #[test]
+    fn a_saved_mix_carries_on_exactly() {
+        let mut psg = Sn76489::new(3_579_545, NoiseLfsr::Sega16);
+        // What a machine gets back from the chip's own saved form.
+        let mut restored = Sn76489::new(3_579_545, NoiseLfsr::Sega16);
+        psg.enable_stereo();
+        for chip in [&mut psg, &mut restored] {
+            sounding(chip, 0);
+            sounding(chip, 1);
+            chip.write_stereo(0x12);
+            ticks(chip, 20_011); // part-way through a sample
+        }
+        restored.restore_stereo_mix(psg.stereo_mix().expect("stereo").clone());
+        ticks(&mut psg, 20_000);
+        ticks(&mut restored, 20_000);
+        assert_eq!(restored.take_buffer_stereo(), psg.take_buffer_stereo());
+    }
+
+    #[test]
+    fn stereo_turned_on_late_carries_on_from_mono() {
+        let mut late = Sn76489::new(3_579_545, NoiseLfsr::Sega16);
+        sounding(&mut late, 0);
+        ticks(&mut late, 20_011);
+        late.enable_stereo();
+        ticks(&mut late, 20_000);
+        let mut mono = Sn76489::new(3_579_545, NoiseLfsr::Sega16);
+        sounding(&mut mono, 0);
+        ticks(&mut mono, 40_011);
+        let mono = mono.take_buffer();
+        assert_eq!(sides(&late.take_buffer_stereo()), [mono.clone(), mono]);
     }
 
     #[test]
