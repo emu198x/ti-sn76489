@@ -329,7 +329,17 @@ impl Sn76489 {
     ///
     /// Returns mono f32 samples at 48 kHz, centered around zero.
     pub fn take_buffer(&mut self) -> Vec<f32> {
-        std::mem::take(&mut self.buffer)
+        let mono = std::mem::take(&mut self.buffer);
+        self.drop_old_channel_samples(mono.len());
+        mono
+    }
+
+    /// Keeps only the newest `len` samples of each channel, so a caller that
+    /// never takes them doesn't collect them for ever.
+    fn drop_old_channel_samples(&mut self, len: usize) {
+        for channel in &mut self.channel_buffers {
+            channel.drain(..channel.len().saturating_sub(len));
+        }
     }
 
     /// Take per-channel audio buffers (drains them).
@@ -337,6 +347,9 @@ impl Sn76489 {
     /// Returns four mono f32 buffers at 48 kHz: tone 0, tone 1, tone 2, noise.
     /// Each channel is the raw averaged output (not DC-blocked) scaled to
     /// 0.0–0.25 range (one quarter of full mix).
+    ///
+    /// Taking the main buffer keeps only the channel samples for the same
+    /// interval, so take these before the next one.
     pub fn take_channel_buffers(&mut self) -> [Vec<f32>; 4] {
         std::array::from_fn(|i| std::mem::take(&mut self.channel_buffers[i]))
     }
@@ -347,7 +360,7 @@ impl Sn76489 {
     /// `stereo_panning` is not applied; see
     /// <https://github.com/emu198x/emu198x/issues/149>.
     pub fn take_buffer_stereo(&mut self) -> Vec<f32> {
-        let mono = std::mem::take(&mut self.buffer);
+        let mono = self.take_buffer();
         // For true stereo we'd need to mix per-channel, but the mono
         // buffer is already mixed. Return duplicated L/R for now.
         let mut stereo = Vec::with_capacity(mono.len() * 2);
@@ -716,6 +729,20 @@ mod tests {
         assert_eq!(checked, 1920);
         assert!(rows.next().is_none(), "unexpected reference rows");
         assert_eq!(mismatches, 0, "first mismatch: {first_mismatch:?}");
+    }
+
+    #[test]
+    fn untaken_channel_buffers_do_not_grow() {
+        let mut psg = Sn76489::new(3_579_545, NoiseLfsr::Sega16);
+        psg.write(0x90);
+        for _ in 0..10 {
+            for _ in 0..59_659 {
+                psg.tick();
+            }
+            let mono = psg.take_buffer();
+            assert!(psg.channel_buffers.iter().all(|ch| ch.len() == mono.len()));
+        }
+        assert!(!psg.take_channel_buffers()[0].is_empty());
     }
 
     #[test]
