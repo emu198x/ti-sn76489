@@ -65,6 +65,7 @@ XRoar and MAME are implementations, not measurements of hardware.
 | Discrete-TI zero period, three channels, periods 5 and 15, every counter phase | XRoar at the same commit. MAME independently maps discrete-TI zero to 1,024 |
 | Sega zero period | MAME and Mesen2, per a test comment |
 | Discrete-TI mode-3 noise following the tone edges | XRoar at the same commit. The datasheet, page 3, names tone generator 3 output as the selected clock |
+| Game Gear panning: all 256 values on all four channels, a change part-way through, and carrying on from a saved mix part-way through a sample | The register layout in SMS Power's SN76489 notes. MAME and Mesen2 use the same one |
 | Register writes, attenuation, noise mode periods, DC removal, saved-state loading | Unit tests that name no outside source |
 
 No test here compares the crate with a recording from a real chip.
@@ -76,10 +77,6 @@ Every Emu198x chip shares one issue tracker, in the
 where this chip's issues carry the `chip:ti-sn76489` label. This list was last
 checked against it on 10 December 2026.
 
-- **Game Gear stereo panning is stored and never applied.** `write_stereo`
-  keeps the panning byte, but `take_buffer_stereo` returns the mono mix
-  duplicated to both sides.
-  ([emu198x#149](https://github.com/emu198x/emu198x/issues/149))
 - **The fixed noise rates are wrong.** The issue reports that fixed noise
   modes shift every 272, 528 and 1,040 clocks instead of 512, 1,024 and
   2,048. The independent noise clock is not modelled correctly.
@@ -111,15 +108,16 @@ These are places where I don't know that the crate is right.
   without evidence.
   ([emu198x#211](https://github.com/emu198x/emu198x/issues/211))
 
+- **When a panning write takes effect.** The crate applies it at the chip's
+  next internal clock, which is up to 16 input clocks later. I have no
+  measurement of the real delay.
+
 ## Not modelled
 
 - **The independent noise clock.** The source says the independent
   noise-counter and slaving model is tracked in issue #211, and the issue
   says a retained clock level is missing from the saved state.
   ([emu198x#211](https://github.com/emu198x/emu198x/issues/211))
-- **Game Gear stereo routing.** The mono mix is duplicated to left and right;
-  a source comment says "for now".
-  ([emu198x#149](https://github.com/emu198x/emu198x/issues/149))
 
 ## Reporting a difference from real hardware
 
