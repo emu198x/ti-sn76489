@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.3](https://github.com/emu198x/ti-sn76489/compare/emu198x-ti-sn76489-v0.1.2...emu198x-ti-sn76489-v0.1.3) - 2026-12-29
+
+### Performance
+
+- run the SN76489 through many clocks at once
+
 ## [0.1.2](https://github.com/emu198x/ti-sn76489/compare/emu198x-ti-sn76489-v0.1.1...emu198x-ti-sn76489-v0.1.2) - 2026-12-23
 
 ### Added
