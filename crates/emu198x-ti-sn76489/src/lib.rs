@@ -389,6 +389,21 @@ impl Sn76489 {
         }
     }
 
+    /// Advances `clocks` master clock cycles, exactly as that many calls to
+    /// [`tick`](Self::tick) would. Only one cycle in 16 does any work.
+    pub fn run(&mut self, mut clocks: u32) {
+        loop {
+            let idle = 15 - self.clock_divider;
+            if clocks <= idle {
+                self.clock_divider += clocks;
+                return;
+            }
+            self.clock_divider = 15;
+            self.tick();
+            clocks -= idle + 1;
+        }
+    }
+
     /// Take the audio output buffer (drains it).
     ///
     /// Returns mono f32 samples at 48 kHz, centered around zero.
@@ -1158,6 +1173,53 @@ mod tests {
             let feedback = (shadow & 0x01) ^ ((shadow >> 3) & 0x01);
             shadow = (shadow >> 1) | (feedback << 15);
             assert_eq!(psg.noise_output, shadow & 0x01 != 0);
+        }
+    }
+
+    /// A small xorshift generator, so a failure repeats.
+    struct Random(u64);
+
+    impl Random {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0 >> 16
+        }
+
+        fn below(&mut self, limit: u64) -> u64 {
+            self.next() % limit
+        }
+
+        fn byte(&mut self) -> u8 {
+            self.next() as u8
+        }
+    }
+
+    #[test]
+    fn running_many_clocks_matches_single_clocks() {
+        for seed in 1..=20_u64 {
+            let mut random = Random(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+            let lfsr = [NoiseLfsr::Sega16, NoiseLfsr::Tms15][(seed % 2) as usize];
+            let mut run = Sn76489::new(4_000_000, lfsr);
+            let mut stepped = Sn76489::new(4_000_000, lfsr);
+            let state = |psg: &Sn76489| {
+                let mut state = vec![psg.clock_divider as u8];
+                psg.save_state(&mut state);
+                state
+            };
+            for turn in 0..1_000 {
+                let (value, clocks) = (random.byte(), random.below(300) as u32);
+                run.write(value);
+                stepped.write(value);
+                for _ in 0..clocks {
+                    stepped.tick();
+                }
+                run.run(clocks);
+                assert_eq!(state(&run), state(&stepped), "seed {seed}, turn {turn}");
+            }
+            assert_eq!(run.take_channel_buffers(), stepped.take_channel_buffers());
+            assert_eq!(run.take_buffer(), stepped.take_buffer());
         }
     }
 }
