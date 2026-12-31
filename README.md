@@ -21,7 +21,8 @@ The crate models the sound generator as the machine's CPU sees it:
   or the third tone channel, and white or periodic feedback.
 - **Output:** the mix downsampled to 48 kHz, with DC removed, plus per-channel
   buffers.
-- **State:** saving and loading the register state.
+- **State:** the whole chip through serde, including the noise clock's level,
+  and the register state on its own through `save_state`.
 
 The input clock is divided by 16 inside the chip. The caller steps the crate
 on the input clock; it owns no bus and makes no callbacks.
@@ -64,6 +65,7 @@ XRoar and MAME are implementations, not measurements of hardware.
 | Nonzero tone periods, all three channels, both variants | XRoar at commit `b8491ab9`, run unchanged. The TI SN76489AN datasheet, PDF page 2, independently gives 16 times the period between output toggles |
 | Discrete-TI zero period, three channels, periods 5 and 15, every counter phase | XRoar at the same commit. MAME independently maps discrete-TI zero to 1,024 |
 | Sega zero period | MAME and Mesen2, per a test comment |
+| The three fixed noise rates on both variants, and changing rate at every internal clock of a shift | The TI SN76489AN data sheet, Table 3: input clock / 512, / 1,024 and / 2,048. XRoar at the same commit and ares at commit `0ac4d822`, both run unchanged, give the same intervals and shift-register contents |
 | Discrete-TI mode-3 noise following the tone edges | XRoar at the same commit. The datasheet, page 3, names tone generator 3 output as the selected clock |
 | Game Gear panning: all 256 values on all four channels, a change part-way through, and carrying on from a saved mix part-way through a sample | The register layout in SMS Power's SN76489 notes. MAME and Mesen2 use the same one |
 | Register writes, attenuation, noise mode periods, DC removal, saved-state loading | Unit tests that name no outside source |
@@ -75,11 +77,13 @@ No test here compares the crate with a recording from a real chip.
 Every Emu198x chip shares one issue tracker, in the
 [emulator's repository](https://github.com/emu198x/emu198x/issues?q=is%3Aissue%20is%3Aopen%20label%3Achip%3Ati-sn76489),
 where this chip's issues carry the `chip:ti-sn76489` label. This list was last
-checked against it on 10 December 2026.
+checked against it on 31 December 2026.
 
-- **The fixed noise rates are wrong.** The issue reports that fixed noise
-  modes shift every 272, 528 and 1,040 clocks instead of 512, 1,024 and
-  2,048. The independent noise clock is not modelled correctly.
+- **Sega mode-3 noise is nearly twice too fast.** With the third tone
+  channel's period at N, the Sega model shifts every 16 x (N + 1) input clocks.
+  SMS Power's notes describe a counter whose output bit clocks the shift
+  register on alternate expiries, which is every 32 x N, and ares does the
+  same. The discrete TI model is right here.
   ([emu198x#211](https://github.com/emu198x/emu198x/issues/211))
 
 ## Uncertainties
@@ -103,21 +107,9 @@ These are places where I don't know that the crate is right.
   noise to the tone edge on the discrete TI model, with the rising-edge
   convention taken from XRoar.
   ([emu198x#211](https://github.com/emu198x/emu198x/issues/211))
-- **Mode-3 noise on the Sega chip.** The Sega model does not slave noise to
-  the tone edge. The issue says the TI edge connection must not be imposed on Sega
-  without evidence.
-  ([emu198x#211](https://github.com/emu198x/emu198x/issues/211))
-
 - **When a panning write takes effect.** The crate applies it at the chip's
   next internal clock, which is up to 16 input clocks later. I have no
   measurement of the real delay.
-
-## Not modelled
-
-- **The independent noise clock.** The source says the independent
-  noise-counter and slaving model is tracked in issue #211, and the issue
-  says a retained clock level is missing from the saved state.
-  ([emu198x#211](https://github.com/emu198x/emu198x/issues/211))
 
 ## Reporting a difference from real hardware
 
