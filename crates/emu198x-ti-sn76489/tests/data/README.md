@@ -50,3 +50,24 @@ startup or sub-clock write latency. The TI datasheet page 3 names tone generator
 3 output as the selected clock; the rising-edge convention is XRoar precedent.
 
 Fixture SHA-256: `0834411d61d08b5e676883af9aaac1012d0276a5129a94bac53ca1a4a84a7a97`.
+
+## Fixed noise rates
+
+`fixed-noise-transitions.csv` holds 2,016 observations. For each pair of fixed
+modes, the chip runs in the first mode until its second shift, then on to every
+internal clock of one whole shift, where the second mode is written. The row
+gives each of the next three shift intervals in input clocks, and the shift
+register afterwards on the TI and Sega chips. Even phases write periodic noise
+and odd ones white.
+
+The TI column is XRoar, at the revision above. The Sega column is ares at commit
+`0ac4d8220c507f2554b048a67cb52a745b32e7ba`, whose `sn76489.cpp` is built
+unchanged against its own `nall` types. Their intervals agree in every row.
+Independently, Table 3 of the TI SN76489AN data sheet gives the steady rates as
+the input clock over 512, 1,024 and 2,048.
+
+The rows show that a noise write keeps the noise clock's count and level. They
+don't cover the phase at power-on or the timing of a write within an internal
+clock.
+
+Fixture SHA-256: `24ba4e54a58cb22c02c0fe29fc90bee4b82425177fcc9de27e31c75fa7f04283`.

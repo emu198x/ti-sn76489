@@ -43,7 +43,7 @@ pub struct Sn76489 {
     noise_period: u16,
     noise_counter: u16,
     noise_shift: u16,
-    noise_output: bool,
+    noise_levels: NoiseLevels,
     noise_attenuation: u8,
     /// True for white noise (XOR feedback), false for periodic noise.
     noise_white: bool,
@@ -73,6 +73,41 @@ pub struct Sn76489 {
     /// chip's saved form, which mono machines share: see [`StereoMix`].
     #[serde(skip)]
     stereo: Option<StereoMix>,
+}
+
+/// The noise channel's two flip-flops.
+///
+/// They are saved in one byte, with the output in bit 0 and the clock in bit 1.
+/// That byte used to hold the output alone, so a state from before the clock
+/// was saved still loads, with its clock low. A version that expects only the
+/// output refuses a byte with the clock high.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(into = "u8", try_from = "u8")]
+struct NoiseLevels {
+    output: bool,
+    /// The square wave that clocks the shift register at the fixed rates. It
+    /// toggles when `noise_counter` runs out and shifts on each rise.
+    clock: bool,
+}
+
+impl From<NoiseLevels> for u8 {
+    fn from(levels: NoiseLevels) -> Self {
+        Self::from(levels.output) | Self::from(levels.clock) << 1
+    }
+}
+
+impl TryFrom<u8> for NoiseLevels {
+    type Error = &'static str;
+
+    fn try_from(levels: u8) -> Result<Self, Self::Error> {
+        if levels > 3 {
+            return Err("SN76489 noise levels out of range");
+        }
+        Ok(Self {
+            output: levels & 1 != 0,
+            clock: levels & 2 != 0,
+        })
+    }
 }
 
 /// The left and right mixes in progress, with their filter history.
@@ -157,7 +192,7 @@ impl Sn76489 {
             noise_period: 0x10,
             noise_counter: 0x10,
             noise_shift: noise_lfsr.seed(),
-            noise_output: false,
+            noise_levels: NoiseLevels::default(),
             noise_attenuation: 0x0F,
             noise_white: false,
             noise_lfsr,
@@ -285,7 +320,39 @@ impl Sn76489 {
             self.noise_shift & 0x01
         };
         self.noise_shift = (self.noise_shift >> 1) | (feedback << self.noise_lfsr.feedback_bit());
-        self.noise_output = self.noise_shift & 0x01 != 0;
+        self.noise_levels.output = self.noise_shift & 0x01 != 0;
+    }
+
+    /// Count one internal clock at a fixed noise rate. Returns whether the
+    /// shift register is clocked.
+    ///
+    /// The counter runs for half a period, 16, 32 or 64 internal clocks, and
+    /// the shift register moves once in each whole one: every 512, 1,024 or
+    /// 2,048 input clocks, as the TI SN76489AN data sheet's Table 3 gives them.
+    fn count_fixed_noise(&mut self) -> bool {
+        self.noise_counter = self.noise_counter.saturating_sub(1);
+        if self.noise_counter != 0 {
+            return false;
+        }
+        self.noise_counter = self.noise_period;
+        self.noise_levels.clock = !self.noise_levels.clock;
+        self.noise_levels.clock
+    }
+
+    /// Count one internal clock of the Sega chip's mode 3. Returns whether the
+    /// shift register is clocked.
+    ///
+    /// This shifts every N + 1 internal clocks, where ares gives 2N. It is
+    /// tracked in emu198x/emu198x#211.
+    fn count_sega_mode3_noise(&mut self) -> bool {
+        if self.noise_counter != 0 {
+            self.noise_counter -= 1;
+            return false;
+        }
+        // Pick up the current period of the tone channel.
+        self.noise_period = self.tone_period[2];
+        self.noise_counter = self.noise_period.max(1);
+        true
     }
 
     /// Write the Game Gear stereo panning register ($06 on GG).
@@ -323,24 +390,15 @@ impl Sn76489 {
             }
         }
 
-        // Discrete TI mode 3 is clocked by the tone generator's output,
-        // not an independent countdown loaded with the same numeric period.
-        if self.noise_lfsr == NoiseLfsr::Tms15 && self.noise_mode == 3 {
-            if !previous_tone3 && self.tone_output[2] {
-                self.step_noise_lfsr();
-            }
-        } else if self.noise_counter == 0 {
-            // If noise is slaved to tone 2, pick up current period
-            if self.noise_mode == 3 {
-                self.noise_period = self.tone_period[2];
-            }
-            // The independent noise-counter/slaving model is tracked in issue #211.
-            self.noise_counter = self.noise_period.max(1);
-
-            // Clock the noise LFSR (variant-dependent taps/width).
+        let noise_clocked = match (self.noise_mode, self.noise_lfsr) {
+            // Discrete TI mode 3 is clocked by the tone generator's output,
+            // not an independent countdown loaded with the same numeric period.
+            (3, NoiseLfsr::Tms15) => !previous_tone3 && self.tone_output[2],
+            (3, NoiseLfsr::Sega16) => self.count_sega_mode3_noise(),
+            _ => self.count_fixed_noise(),
+        };
+        if noise_clocked {
             self.step_noise_lfsr();
-        } else {
-            self.noise_counter -= 1;
         }
 
         // Mix and downsample
@@ -475,7 +533,7 @@ impl Sn76489 {
             }
         }
 
-        if self.noise_output {
+        if self.noise_levels.output {
             channels[3] = Self::attenuation_to_volume(self.noise_attenuation) / 4.0;
         }
 
@@ -494,6 +552,10 @@ impl Sn76489 {
     /// noise_counter (2) + noise_shift (2) + noise_output (1) +
     /// noise_attenuation (1) + noise_white (1) + latched_register (1) +
     /// stereo_panning (1) = 30 bytes.
+    ///
+    /// This is the register state, not everything the chip needs to carry on
+    /// exactly: it leaves out the clock divider, the noise clock's level and
+    /// the samples in progress. The serde form holds all of them.
     pub fn save_state(&self, out: &mut Vec<u8>) {
         for period in self.tone_period {
             out.extend_from_slice(&period.to_le_bytes());
@@ -509,7 +571,7 @@ impl Sn76489 {
         out.extend_from_slice(&self.noise_period.to_le_bytes());
         out.extend_from_slice(&self.noise_counter.to_le_bytes());
         out.extend_from_slice(&self.noise_shift.to_le_bytes());
-        out.push(u8::from(self.noise_output));
+        out.push(u8::from(self.noise_levels.output));
         out.push(self.noise_attenuation);
         out.push(u8::from(self.noise_white));
         out.push(self.latched_register);
@@ -517,6 +579,7 @@ impl Sn76489 {
     }
 
     /// Restore PSG state from a byte slice. Returns bytes consumed or error.
+    /// The noise clock, which that state leaves out, restarts low.
     pub fn load_state(&mut self, data: &[u8]) -> Result<usize, String> {
         let needed = 30;
         if data.len() < needed {
@@ -547,7 +610,10 @@ impl Sn76489 {
         p += 2;
         self.noise_shift = u16::from_le_bytes([data[p], data[p + 1]]);
         p += 2;
-        self.noise_output = data[p] != 0;
+        self.noise_levels = NoiseLevels {
+            output: data[p] != 0,
+            clock: false,
+        };
         p += 1;
         self.noise_attenuation = data[p];
         p += 1;
@@ -818,6 +884,101 @@ mod tests {
         assert_eq!(checked, 1920);
         assert!(rows.next().is_none(), "unexpected reference rows");
         assert_eq!(mismatches, 0, "first mismatch: {first_mismatch:?}");
+    }
+
+    #[test]
+    fn fixed_noise_rates_match_the_references_across_mode_writes() {
+        fn next_shift(psg: &mut Sn76489) -> [u32; 2] {
+            let previous = psg.noise_shift;
+            for tick in 1..65_536 {
+                psg.tick();
+                if psg.noise_shift != previous {
+                    return [tick, u32::from(psg.noise_shift)];
+                }
+            }
+            panic!("missing noise shift");
+        }
+        let mut rows = include_str!("../tests/data/fixed-noise-transitions.csv").lines();
+        assert_eq!(
+            rows.next(),
+            Some("from,to,phase,event,interval,ti_lfsr,sega_lfsr")
+        );
+        let mut expected = rows.map(|row| -> Vec<u32> {
+            row.split(',')
+                .map(|v| v.parse().expect("reference number"))
+                .collect()
+        });
+        let mut checked = 0;
+        for from in 0..3_u32 {
+            // The TI data sheet's fixed rates, in input clocks to a shift.
+            let period = 512 << from;
+            for to in 0..3_u32 {
+                for phase in 0..period / 16 {
+                    let mut chips = [NoiseLfsr::Tms15, NoiseLfsr::Sega16]
+                        .map(|variant| Sn76489::new(4_000_000, variant));
+                    for psg in &mut chips {
+                        psg.write(0xE0 | from as u8);
+                        next_shift(psg);
+                        assert_eq!(next_shift(psg)[0], period, "mode {from}");
+                        ticks(psg, 16 * phase);
+                        psg.write(0xE0 | (phase as u8 & 1) << 2 | to as u8);
+                    }
+                    for event in 0..3 {
+                        let row = expected.next().expect("reference row");
+                        assert_eq!(row[..4], [from, to, phase, event]);
+                        let [ti, sega] = chips.each_mut().map(next_shift);
+                        assert_eq!(ti, [row[4], row[5]], "TI, {row:?}");
+                        assert_eq!(sega, [row[4], row[6]], "Sega, {row:?}");
+                        checked += 1;
+                    }
+                }
+            }
+        }
+        assert_eq!(checked, 2016);
+        assert!(expected.next().is_none(), "unexpected reference rows");
+    }
+
+    #[test]
+    fn sega_mode_3_keeps_its_interval() {
+        for (period, interval) in [(0_u16, 32), (1, 32), (2, 48), (7, 128), (1023, 16_384)] {
+            let mut psg = Sn76489::new(3_579_545, NoiseLfsr::Sega16);
+            psg.write(0xC0 | (period & 0x0F) as u8);
+            psg.write((period >> 4) as u8);
+            psg.write(0xE3);
+            let mut shifts = Vec::new();
+            let mut previous = psg.noise_shift;
+            for tick in 0..100_000 {
+                psg.tick();
+                if psg.noise_shift != previous {
+                    previous = psg.noise_shift;
+                    shifts.push(tick);
+                }
+            }
+            assert!(shifts.len() > 2, "period {period}");
+            for pair in shifts.windows(2) {
+                assert_eq!(pair[1] - pair[0], interval, "period {period}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_noise_clock_is_saved_in_the_output_flag() {
+        for levels in 0..4_u8 {
+            let decoded = NoiseLevels::try_from(levels).expect("two flags");
+            assert_eq!(u8::from(decoded), levels);
+        }
+        // What every state held before the clock was saved.
+        for output in [false, true] {
+            let old = NoiseLevels::try_from(u8::from(output)).expect("old flag");
+            assert_eq!(
+                old,
+                NoiseLevels {
+                    output,
+                    clock: false
+                }
+            );
+        }
+        assert!(NoiseLevels::try_from(4).is_err());
     }
 
     #[test]
@@ -1153,7 +1314,7 @@ mod tests {
             (0..40)
                 .map(|_| {
                     psg.step_noise_lfsr();
-                    psg.noise_output
+                    psg.noise_levels.output
                 })
                 .collect::<Vec<_>>()
         };
@@ -1172,7 +1333,7 @@ mod tests {
             psg.step_noise_lfsr();
             let feedback = (shadow & 0x01) ^ ((shadow >> 3) & 0x01);
             shadow = (shadow >> 1) | (feedback << 15);
-            assert_eq!(psg.noise_output, shadow & 0x01 != 0);
+            assert_eq!(psg.noise_levels.output, shadow & 0x01 != 0);
         }
     }
 
@@ -1204,7 +1365,7 @@ mod tests {
             let mut run = Sn76489::new(4_000_000, lfsr);
             let mut stepped = Sn76489::new(4_000_000, lfsr);
             let state = |psg: &Sn76489| {
-                let mut state = vec![psg.clock_divider as u8];
+                let mut state = vec![psg.clock_divider as u8, psg.noise_levels.into()];
                 psg.save_state(&mut state);
                 state
             };
