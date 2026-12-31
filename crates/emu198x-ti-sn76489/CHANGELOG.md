@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.4](https://github.com/emu198x/ti-sn76489/compare/emu198x-ti-sn76489-v0.1.3...emu198x-ti-sn76489-v0.1.4) - 2026-12-31
+
+### Fixed
+
+- stop tone-driven noise playing almost an octave high on Sega machines
+- play the fixed noise rates at the right speed
+
 ## [0.1.3](https://github.com/emu198x/ti-sn76489/compare/emu198x-ti-sn76489-v0.1.2...emu198x-ti-sn76489-v0.1.3) - 2026-12-29
 
 ### Performance
