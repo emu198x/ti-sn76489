@@ -71,3 +71,21 @@ don't cover the phase at power-on or the timing of a write within an internal
 clock.
 
 Fixture SHA-256: `24ba4e54a58cb22c02c0fe29fc90bee4b82425177fcc9de27e31c75fa7f04283`.
+
+## Sega mode-3 noise
+
+`sega-mode3-transitions.csv` holds 2,226 observations in 742 cases, from ares at
+the commit above, built the same way. Each case sets the third tone's period and
+a noise mode, runs to the second shift and then on by `phase` internal clocks.
+It then writes a new period or a new mode, and records the next three shift
+intervals in input clocks with the shift register after each. The cases are:
+
+- mode 3 left alone, at periods 0, 1, 2, 3, 7, 31, 254 and 1,023;
+- mode 3 at periods 5 and 15, changed to 0, 1, 7 or 300 at every internal clock;
+- mode 3 at periods 1, 5 and 15, changed to each fixed rate at every internal
+  clock;
+- each fixed rate, changed to mode 3 at periods 0 and 7 at every internal clock.
+
+A new noise mode is periodic at even phases and white at odd ones.
+
+Fixture SHA-256: `1eff4c9e005480f14698d538bb797f4cd866142afede28122ba7719783003115`.
