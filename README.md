@@ -66,6 +66,7 @@ XRoar and MAME are implementations, not measurements of hardware.
 | Discrete-TI zero period, three channels, periods 5 and 15, every counter phase | XRoar at the same commit. MAME independently maps discrete-TI zero to 1,024 |
 | Sega zero period | MAME and Mesen2, per a test comment |
 | The three fixed noise rates on both variants, and changing rate at every internal clock of a shift | The TI SN76489AN data sheet, Table 3: input clock / 512, / 1,024 and / 2,048. XRoar at the same commit and ares at commit `0ac4d822`, both run unchanged, give the same intervals and shift-register contents |
+| Sega mode-3 noise, at periods from 0 to 1,023, with the third tone's period or the noise rate changed at every internal clock of a shift | SMS Power's SN76489 notes: the counter is reset to the third tone's period, and the shift register moves once for every two times it runs out. ares at commit `0ac4d822`, run unchanged, gives the same intervals and shift-register contents. MAME and Genesis Plus GX also shift every 32 times the period |
 | Discrete-TI mode-3 noise following the tone edges | XRoar at the same commit. The datasheet, page 3, names tone generator 3 output as the selected clock |
 | Game Gear panning: all 256 values on all four channels, a change part-way through, and carrying on from a saved mix part-way through a sample | The register layout in SMS Power's SN76489 notes. MAME and Mesen2 use the same one |
 | Register writes, attenuation, noise mode periods, DC removal, saved-state loading | Unit tests that name no outside source |
@@ -79,12 +80,7 @@ Every Emu198x chip shares one issue tracker, in the
 where this chip's issues carry the `chip:ti-sn76489` label. This list was last
 checked against it on 31 December 2026.
 
-- **Sega mode-3 noise is nearly twice too fast.** With the third tone
-  channel's period at N, the Sega model shifts every 16 x (N + 1) input clocks.
-  SMS Power's notes describe a counter whose output bit clocks the shift
-  register on alternate expiries, which is every 32 x N, and ares does the
-  same. The discrete TI model is right here.
-  ([emu198x#211](https://github.com/emu198x/emu198x/issues/211))
+I know of none. The uncertainties below may turn out to hide some.
 
 ## Uncertainties
 

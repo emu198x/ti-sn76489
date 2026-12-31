@@ -85,7 +85,7 @@ pub struct Sn76489 {
 #[serde(into = "u8", try_from = "u8")]
 struct NoiseLevels {
     output: bool,
-    /// The square wave that clocks the shift register at the fixed rates. It
+    /// The square wave that clocks the shift register, except in TI mode 3. It
     /// toggles when `noise_counter` runs out and shifts on each rise.
     clock: bool,
 }
@@ -323,36 +323,27 @@ impl Sn76489 {
         self.noise_levels.output = self.noise_shift & 0x01 != 0;
     }
 
-    /// Count one internal clock at a fixed noise rate. Returns whether the
-    /// shift register is clocked.
+    /// Count one internal clock of the noise channel's own counter. Returns
+    /// whether the shift register is clocked.
     ///
-    /// The counter runs for half a period, 16, 32 or 64 internal clocks, and
-    /// the shift register moves once in each whole one: every 512, 1,024 or
-    /// 2,048 input clocks, as the TI SN76489AN data sheet's Table 3 gives them.
-    fn count_fixed_noise(&mut self) -> bool {
+    /// The counter runs for half a period and the shift register moves once in
+    /// each whole one. At the fixed rates half a period is 16, 32 or 64
+    /// internal clocks, so shifts are 512, 1,024 or 2,048 input clocks apart,
+    /// as the TI SN76489AN data sheet's Table 3 gives them. In the Sega chip's
+    /// mode 3 it is the third tone channel's period N, so they are 32 x N
+    /// apart (SMS Power's SN76489 notes, "Noise channel").
+    fn count_noise(&mut self) -> bool {
         self.noise_counter = self.noise_counter.saturating_sub(1);
         if self.noise_counter != 0 {
             return false;
         }
-        self.noise_counter = self.noise_period;
+        if self.noise_mode == 3 {
+            // Pick up the tone channel's current period.
+            self.noise_period = self.tone_period[2];
+        }
+        self.noise_counter = self.noise_period.max(1);
         self.noise_levels.clock = !self.noise_levels.clock;
         self.noise_levels.clock
-    }
-
-    /// Count one internal clock of the Sega chip's mode 3. Returns whether the
-    /// shift register is clocked.
-    ///
-    /// This shifts every N + 1 internal clocks, where ares gives 2N. It is
-    /// tracked in emu198x/emu198x#211.
-    fn count_sega_mode3_noise(&mut self) -> bool {
-        if self.noise_counter != 0 {
-            self.noise_counter -= 1;
-            return false;
-        }
-        // Pick up the current period of the tone channel.
-        self.noise_period = self.tone_period[2];
-        self.noise_counter = self.noise_period.max(1);
-        true
     }
 
     /// Write the Game Gear stereo panning register ($06 on GG).
@@ -394,8 +385,7 @@ impl Sn76489 {
             // Discrete TI mode 3 is clocked by the tone generator's output,
             // not an independent countdown loaded with the same numeric period.
             (3, NoiseLfsr::Tms15) => !previous_tone3 && self.tone_output[2],
-            (3, NoiseLfsr::Sega16) => self.count_sega_mode3_noise(),
-            _ => self.count_fixed_noise(),
+            _ => self.count_noise(),
         };
         if noise_clocked {
             self.step_noise_lfsr();
@@ -939,26 +929,66 @@ mod tests {
     }
 
     #[test]
-    fn sega_mode_3_keeps_its_interval() {
-        for (period, interval) in [(0_u16, 32), (1, 32), (2, 48), (7, 128), (1023, 16_384)] {
-            let mut psg = Sn76489::new(3_579_545, NoiseLfsr::Sega16);
-            psg.write(0xC0 | (period & 0x0F) as u8);
-            psg.write((period >> 4) as u8);
-            psg.write(0xE3);
-            let mut shifts = Vec::new();
-            let mut previous = psg.noise_shift;
-            for tick in 0..100_000 {
+    fn sega_mode_3_noise_matches_the_reference_across_writes() {
+        fn next_shift(psg: &mut Sn76489) -> [u32; 2] {
+            let previous = psg.noise_shift;
+            for tick in 1..200_000 {
                 psg.tick();
                 if psg.noise_shift != previous {
-                    previous = psg.noise_shift;
-                    shifts.push(tick);
+                    return [tick, u32::from(psg.noise_shift)];
                 }
             }
-            assert!(shifts.len() > 2, "period {period}");
-            for pair in shifts.windows(2) {
-                assert_eq!(pair[1] - pair[0], interval, "period {period}");
+            panic!("missing noise shift");
+        }
+        fn set_tone_3(psg: &mut Sn76489, period: u32) {
+            psg.write(0xC0 | (period & 0x0F) as u8);
+            psg.write((period >> 4) as u8);
+        }
+        let mut rows = include_str!("../tests/data/sega-mode3-transitions.csv").lines();
+        assert_eq!(
+            rows.next(),
+            Some("mode,period,phase,new_mode,new_period,event,interval,lfsr")
+        );
+        let rows: Vec<Vec<u32>> = rows
+            .map(|row| {
+                row.split(',')
+                    .map(|v| v.parse().expect("reference number"))
+                    .collect()
+            })
+            .collect();
+        assert_eq!(rows.len(), 2226);
+        let mut mismatches = Vec::new();
+        for case in rows.chunks(3) {
+            let [mode, period, phase, new_mode, new_period] = case[0][..5] else {
+                unreachable!("eight columns");
+            };
+            let mut psg = Sn76489::new(3_579_545, NoiseLfsr::Sega16);
+            set_tone_3(&mut psg, period);
+            psg.write(0xE0 | mode as u8);
+            next_shift(&mut psg);
+            next_shift(&mut psg);
+            ticks(&mut psg, 16 * phase);
+            if new_period != period {
+                set_tone_3(&mut psg, new_period);
+            }
+            if new_mode != mode {
+                psg.write(0xE0 | (phase as u8 & 1) << 2 | new_mode as u8);
+            }
+            for (event, row) in case.iter().enumerate() {
+                assert_eq!(row[..5], case[0][..5]);
+                assert_eq!(row[5], event as u32);
+                let actual = next_shift(&mut psg);
+                if actual != row[6..] {
+                    mismatches.push((row, actual));
+                }
             }
         }
+        assert!(
+            mismatches.is_empty(),
+            "{} mismatches; first: {:?}",
+            mismatches.len(),
+            mismatches.first()
+        );
     }
 
     #[test]
